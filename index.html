@@ -6848,5 +6848,258 @@ function histCambios(antes, despues){
   .esc-modal{max-height:100%;border-radius:0}
 }
 </style>
+<!-- ===================== CONSULTAS DE REDES (CRM) ===================== -->
+<!-- Lo carga el bot de WhatsApp (tabla bot_casos). Solo lo ve quien figura en bot_tablero_acceso: lo controla la base. -->
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const norm = s => (s==null?'':String(s)).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+  const ETAPAS = [['nuevo','Nuevo','#0a84ff'],['hablando','Hablando','#c9a55a'],['papeles','Faltan papeles','#ff9f0a'],['firmo','Firmó','#30a46c'],['perdido','Perdido','#8e8e93']];
+  const ic = p => '<svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">'+p+'</svg>';
+  const I_CHAT = '<path d="M21 11.5a8.4 8.4 0 0 1-12.3 7.4L3 21l2.1-5.7A8.4 8.4 0 1 1 21 11.5z"/>';
+  const I_X = '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>';
+  const etapa = c => c.etapa_manual || c.etapa;
+  const abierto = c => !['firmo','perdido'].includes(etapa(c));
+  const f = c => c.ficha || {};
+  /* Vale lo que anotó el equipo, salvo que después haya habido un resultado nuevo; si no, lo que sugiere el bot. */
+  const prox = c => !abierto(c) ? null : c.proximo && !(c.resultado_at && c.proximo_puesto_at && new Date(c.resultado_at) > new Date(c.proximo_puesto_at)) ? {t:c.proximo, at:c.proximo_at, mio:true} : c.proximo_bot ? {t:c.proximo_bot, at:c.proximo_bot_at} : null;
+  const COLS = 'tel,nombre,abogado,etapa,etapa_manual,resumen,papeles,motivo,anuncio,grave,primer_contacto,ultimo_mensaje,resultado_at,proximo,proximo_at,proximo_puesto_at,proximo_bot,proximo_bot_at,sirve,contactado';
+  let casos = [], permiso = false, cargando = false, arrastrando = null, pedido = 0, vista = 'tablero', ficha = null, notas = [];
+  const filtro = {q:'', abogado:'', solo:''};
+
+  /* --- Pantalla y menú (el botón aparece recién cuando la base dice que puede) --- */
+  document.querySelector('.sidebar-nav .nav-btn[onclick="showView(\'calendario\')"]').insertAdjacentHTML('afterend',
+    '<button class="nav-btn" id="nav-consultas" style="display:none" onclick="showView(\'consultas\')">'+ic(I_CHAT)+'Consultas</button>');
+  $('view-equipo').insertAdjacentHTML('afterend',
+    '<div id="view-consultas" style="display:none"><div class="topbar"><div class="topbar-title">Consultas de redes</div>'+
+      '<div class="tk-seg" id="cq-vista">'+[['tablero','Tablero'],['lista','Lista'],['numeros','Números']].map(v=>'<button data-v="'+v[0]+'" onclick="cqVista(\''+v[0]+'\')">'+v[1]+'</button>').join('')+'</div></div>'+
+      '<div class="content"><div class="cq-stats" id="cq-stats"></div>'+
+      '<div class="tk-toolbar" id="cq-barra"><div class="search-wrap"><svg class="search-icon" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input class="search-input" id="cq-q" placeholder="Buscar por nombre, teléfono o seguro"></div>'+
+      '<select id="cq-ab" class="es-sel" aria-label="Abogado"></select></div>'+
+      '<div class="kb-board" id="cq-board"></div><div id="cq-lista"></div><div id="cq-num"></div></div></div>');
+  document.body.insertAdjacentHTML('beforeend','<div class="cq-fondo" id="cq-ficha" onclick="if(event.target===this)cqCerrar()"><div class="cq-panel" role="dialog" aria-modal="true" aria-label="Ficha de la consulta" id="cq-panel"></div></div>');
+  const _showView = showView;
+  showView = function(v){
+    const ve = $('view-consultas');
+    if(v!=='consultas'){ ve.style.display = 'none'; $('nav-consultas').classList.remove('active'); return _showView.apply(this, arguments); }
+    if(!permiso) return;
+    currentView = 'consultas';
+    document.querySelectorAll('[id^="view-"]').forEach(el=>{ if(el!==ve) el.style.display = 'none'; });
+    ve.style.display = '';
+    document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.tab-btn[data-v]').forEach(b=>b.classList.remove('active'));
+    $('nav-consultas').classList.add('active');
+    if(window.innerWidth <= 768) closeSidebar();
+    window.scrollTo(0,0);
+    render(); cargar();
+  };
+
+  /* --- Quién lo ve --- */
+  async function comprobar(sesion){
+    const n = ++pedido;
+    let puede = false;
+    if(sesion && navigator.onLine){ const r = await sb.rpc('ve_tablero'); puede = !r.error && r.data===true; }
+    if(n!==pedido) return;
+    permiso = puede;
+    $('nav-consultas').style.display = permiso ? '' : 'none';
+    if(!permiso){ casos = []; cqCerrar(); ['cq-board','cq-stats','cq-lista','cq-num'].forEach(i=>{ $(i).innerHTML = ''; }); if(currentView==='consultas') showView('dashboard'); }
+  }
+  sb.auth.onAuthStateChange((ev, s)=>{ if(ev!=='TOKEN_REFRESHED') setTimeout(()=>comprobar(s), 0); });
+
+  /* --- Datos --- */
+  async function cargar(){
+    if(cargando || !permiso) return;
+    cargando = true;
+    if(!casos.length) $('cq-board').innerHTML = '<div class="cmdk-empty">Cargando consultas</div>';
+    const {data, error} = await sb.from('bot_casos').select(COLS).gte('ultimo_mensaje', new Date(Date.now()-60*864e5).toISOString()).order('ultimo_mensaje',{ascending:false,nullsFirst:false}).limit(500);
+    cargando = false;
+    if(error){ if(!casos.length) $('cq-board').innerHTML = '<div class="cmdk-empty">No se pudieron cargar las consultas. Revisá tu conexión.</div>'; return; }
+    casos = data||[]; render();
+  }
+  setInterval(()=>{ if(currentView==='consultas' && !document.hidden && !arrastrando && !ficha) cargar(); }, 60000);
+
+  async function guardar(c, cambio, aviso){
+    const antes = {}; Object.keys(cambio).forEach(k=>{ antes[k] = c[k]; });
+    Object.assign(c, cambio); if('proximo' in cambio) c.proximo_puesto_at = new Date().toISOString(); render(); if(ficha===c) pintarFicha();
+    const {data, error} = await sb.from('bot_casos').update(cambio).eq('tel', c.tel).select('tel');
+    if(error || !data?.length){ Object.assign(c, antes); render(); if(ficha===c) pintarFicha(); showToast('No se pudo guardar', true); return; }
+    showToast(aviso);
+  }
+  window.cqMover = function(tel, e){
+    const c = casos.find(x=>x.tel===tel); if(!c || etapa(c)===e || !ETAPAS.some(x=>x[0]===e)) return;
+    return guardar(c, {etapa_manual:e}, (c.nombre||'Consulta')+': '+ETAPAS.find(x=>x[0]===e)[1]);
+  };
+
+  /* --- Formato --- */
+  const dias = x => x ? Math.floor((new Date().setHours(0,0,0,0)-new Date(x).setHours(0,0,0,0))/864e5+.001) : 0;
+  const hace = x => { if(!x) return ''; const d = dias(x); return d<=0 ? 'hoy' : d===1 ? 'ayer' : 'hace '+d+' días'; };
+  const cuando = x => new Date(x).toLocaleString('es-AR',{weekday:'short',day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+  const telLindo = t => { const m = /^549(11)(\d{4})(\d{4})$/.exec(t); return m ? m[1]+' '+m[2]+'-'+m[3] : '+'+t; };
+  const vencido = c => !!prox(c)?.at && new Date(prox(c).at) < new Date(new Date().setHours(23,59,59));
+  const textoProx = c => { const p = prox(c); return p.t + (p.at && new Date(p.at) > new Date() ? ', '+cuando(p.at) : ''); };
+  const punto = e => { const x = ETAPAS.find(y=>y[0]===e); return '<span class="kb-dot" style="background:'+x[2]+'"></span>'; };
+  const pct = (a,b) => b ? Math.round(a*100/b)+'%' : '0%';
+
+  function filtrados(){
+    const q = norm(filtro.q);
+    return casos.filter(c=>(!filtro.abogado||c.abogado===filtro.abogado) && (!filtro.solo||FILTROS[filtro.solo](c)) &&
+      (!q||[c.nombre,c.tel,telLindo(c.tel),c.resumen,c.anuncio].some(z=>norm(z).includes(q))));
+  }
+  const FILTROS = {hoy:vencido, grave:c=>c.grave&&abierto(c), quieto:c=>abierto(c)&&dias(c.ultimo_mensaje)>=3, firmo:c=>etapa(c)==='firmo'};
+  window.cqSolo = k => { filtro.solo = filtro.solo===k ? '' : k; if(vista==='numeros') vista = 'tablero'; render(); };
+  window.cqVista = v => { vista = v; render(); };
+
+  /* --- Dibujo --- */
+  function tarjeta(c){
+    const e = etapa(c);
+    return '<div class="kb-card'+(c.grave?' cq-grave':'')+'" draggable="true" tabindex="0" data-id="'+h(c.tel)+'">'+
+      '<div class="cq-t1"><span class="kb-nombre">'+h(c.nombre||'Sin nombre')+'</span>'+(c.grave?'<span class="cq-tag">Grave</span>':'')+'</div>'+
+      (c.resumen?'<div class="cq-res">'+h(c.resumen)+'</div>':'')+
+      (e==='perdido'&&c.motivo?'<div class="cq-res">Motivo: '+h(c.motivo)+'</div>':'')+
+      (prox(c)?'<div class="cq-prox'+(vencido(c)?' ya':'')+'">'+h(textoProx(c))+'</div>':'')+
+      (c.papeles&&abierto(c)?barraPapeles(c.papeles):'')+
+      '<div class="kb-foot"><span class="cq-hace" title="Último mensaje del cliente">'+h(hace(c.ultimo_mensaje))+'</span>'+(c.abogado?'<span class="kb-chip">'+h(c.abogado)+'</span>':'')+'</div></div>';
+  }
+  function barraPapeles(p){
+    const [a,b] = p.split('/').map(Number);
+    return '<div class="cq-pap"><div class="cq-riel"><i style="width:'+pct(a,b)+'"></i></div><span>'+h(p)+' papeles</span></div>';
+  }
+  function render(){
+    const abs = [...new Set(casos.map(c=>c.abogado).filter(Boolean))].sort();
+    $('cq-ab').innerHTML = '<option value="">Todos los abogados</option>'+abs.map(a=>'<option'+(a===filtro.abogado?' selected':'')+'>'+h(a)+'</option>').join('');
+    document.querySelectorAll('#cq-vista button').forEach(b=>b.classList.toggle('on', b.dataset.v===vista));
+    const base = casos.filter(c=>!filtro.abogado||c.abogado===filtro.abogado);
+    $('cq-stats').innerHTML = [['hoy','Para hacer hoy','llamadas y tareas'],['grave','Casos graves','sin cerrar'],['quieto','Se están enfriando','3 días o más sin escribir'],['firmo','Firmaron','últimos 60 días']]
+      .map(x=>'<button class="cq-stat'+(filtro.solo===x[0]?' on':'')+'" aria-pressed="'+(filtro.solo===x[0])+'" onclick="cqSolo(\''+x[0]+'\')"><b>'+base.filter(FILTROS[x[0]]).length+'</b><span>'+x[1]+'</span><small>'+x[2]+'</small></button>').join('');
+    $('cq-barra').style.display = vista==='numeros' ? 'none' : '';
+    $('cq-board').style.display = vista==='tablero' ? 'grid' : 'none';
+    $('cq-lista').style.display = vista==='lista' ? '' : 'none';
+    $('cq-num').style.display = vista==='numeros' ? '' : 'none';
+    ({tablero:pintarTablero, lista:pintarLista, numeros:pintarNumeros})[vista]();
+  }
+  function pintarTablero(){
+    const l = filtrados(), b = $('cq-board');
+    b.style.gridTemplateColumns = 'repeat('+ETAPAS.length+',minmax(196px,1fr))';
+    b.innerHTML = ETAPAS.map(x=>{ const it = l.filter(c=>etapa(c)===x[0]).sort((p,q)=>(q.grave-p.grave)||(vencido(q)-vencido(p)));
+      return '<div class="kb-col" data-e="'+x[0]+'"><div class="kb-head">'+punto(x[0])+'<span class="kb-title">'+x[1]+'</span><span class="tk-col-count">'+it.length+'</span></div><div class="kb-list">'+(it.map(tarjeta).join('')||'<div class="tk-col-empty">Sin consultas</div>')+'</div></div>'; }).join('');
+  }
+  function pintarLista(){
+    const l = filtrados();
+    $('cq-lista').innerHTML = !l.length ? '<div class="tk-col-empty">No hay consultas con ese filtro</div>' :
+      '<div class="full-card cq-tabla"><table><thead><tr><th>Cliente</th><th>Etapa</th><th>Próximo paso</th><th>Papeles</th><th>Abogado</th><th>Publicidad</th><th>Escribió</th></tr></thead><tbody>'+
+      l.map(c=>'<tr tabindex="0" data-id="'+h(c.tel)+'"><td><b>'+h(c.nombre||'Sin nombre')+'</b>'+(c.grave?' <span class="cq-tag">Grave</span>':'')+'<small>'+h(telLindo(c.tel))+'</small></td><td class="cq-nw">'+punto(etapa(c))+' '+ETAPAS.find(x=>x[0]===etapa(c))[1]+'</td><td'+(vencido(c)?' class="cq-ya"':'')+'>'+h(prox(c)?textoProx(c):'')+'</td><td>'+h(c.papeles||'')+'</td><td>'+h(c.abogado||'')+'</td><td>'+h(c.anuncio||'')+'</td><td class="cq-nw">'+h(hace(c.ultimo_mensaje))+'</td></tr>').join('')+'</tbody></table></div>';
+  }
+  function pintarNumeros(){
+    const t = casos.length, sirve = casos.filter(c=>c.sirve===true), con = casos.filter(c=>c.contactado), firm = casos.filter(FILTROS.firmo);
+    const fila = (n,v,max,sub) => '<div class="cq-fila"><span>'+h(n)+'</span><div class="cq-riel"><i style="width:'+pct(v,max)+'"></i></div><b>'+v+'</b><small>'+h(sub||'')+'</small></div>';
+    const grupo = (campo, vacio) => { const g = {}; casos.forEach(c=>{ const k = c[campo]||vacio; (g[k] = g[k]||[]).push(c); }); return Object.entries(g).sort((a,b)=>b[1].length-a[1].length); };
+    const tabla = (tit, col, g) => '<div class="full-card"><h3 class="cq-h">'+tit+'</h3><div class="cq-tabla"><table><thead><tr><th>'+col+'</th><th>Consultas</th><th>Sirven</th><th>Contactados</th><th>Firmaron</th></tr></thead><tbody>'+
+      g.map(([n,l])=>'<tr><td><b>'+h(n)+'</b></td><td>'+l.length+'</td><td>'+l.filter(c=>c.sirve===true).length+'</td><td>'+l.filter(c=>c.contactado).length+'</td><td>'+l.filter(FILTROS.firmo).length+'</td></tr>').join('')+'</tbody></table></div></div>';
+    const mot = {}; casos.filter(c=>etapa(c)==='perdido').forEach(c=>{ const k = c.motivo||'Sin motivo anotado'; mot[k] = (mot[k]||0)+1; });
+    const ms = Object.entries(mot).sort((a,b)=>b[1]-a[1]);
+    $('cq-num').innerHTML = '<div class="cq-dos"><div class="full-card"><h3 class="cq-h">De la consulta a la firma</h3>'+fila('Consultas',t,t,'')+fila('El caso sirve',sirve.length,t,pct(sirve.length,t))+fila('Contactados',con.length,t,pct(con.length,t))+fila('Firmaron',firm.length,t,pct(firm.length,t))+'</div>'+
+      '<div class="full-card"><h3 class="cq-h">Por qué se pierden</h3>'+(ms.map(m=>fila(m[0],m[1],ms[0][1],'')).join('')||'<p class="cq-gris">Ninguna perdida.</p>')+'</div></div>'+
+      tabla('Por abogado','Abogado',grupo('abogado','Sin abogado'))+tabla('Por publicidad','Publicidad',grupo('anuncio','Sin dato'));
+  }
+
+  /* --- Ficha --- */
+  window.cqAbrir = async function(tel){
+    ficha = casos.find(x=>x.tel===tel)||null; if(!ficha) return;
+    notas = []; pintarFicha(); $('cq-ficha').classList.add('open'); document.body.style.overflow = 'hidden'; $('cq-panel').scrollTop = 0;
+    const de = ficha, [r, d] = await Promise.all([sb.from('bot_casos_notas').select('*').eq('tel', tel).order('creado_at',{ascending:false}), sb.from('bot_casos').select('ficha').eq('tel', tel).maybeSingle()]);
+    if(ficha!==de) return;
+    if(r.error || d.error) showToast('No se pudo cargar toda la ficha', true);
+    notas = r.data||[]; if(d.data) de.ficha = d.data.ficha;
+    /* Si ya empezó a escribir, no se le borra. */
+    const v = ['cq-px','cq-pf','cq-nt'].map(i=>$(i)?.value), en = document.activeElement?.id; pintarFicha();
+    ['cq-px','cq-pf','cq-nt'].forEach((i,k)=>{ if(v[k]) $(i).value = v[k]; }); if(/^cq-/.test(en||'')) $(en)?.focus();
+  };
+  window.cqCerrar = function(){ if(!ficha) return; ficha = null; $('cq-ficha').classList.remove('open'); document.body.style.overflow = ''; };
+  document.addEventListener('keydown', ev=>{ if(ev.key==='Escape') cqCerrar(); });
+  function pintarNotas(){ const n = $('cq-notas'); if(n) n.innerHTML = notas.map(x=>'<div class="cq-nota"><p>'+h(x.texto)+'</p><small>'+h(x.autor||'')+' · '+h(cuando(x.creado_at))+'</small></div>').join(''); }
+  function pintarFicha(){
+    const c = ficha, x = f(c), e = etapa(c), nom = h(c.nombre||'Sin nombre');
+    const datos = (x.datos||[]).filter(d=>d[1]);
+    const pap = x.papeles||[], falt = pap.filter(p=>!p[1]).length;
+    $('cq-panel').innerHTML =
+      '<div class="cq-cab"><div><h2>'+nom+(c.grave?' <span class="cq-tag">Grave</span>':'')+'</h2><p>'+h(telLindo(c.tel))+(c.abogado?' · '+h(c.abogado):'')+(c.anuncio?' · Vino por '+h(c.anuncio):'')+'</p></div><button class="close-btn" onclick="cqCerrar()" aria-label="Cerrar">'+ic(I_X)+'</button></div>'+
+      '<div class="cq-acc"><a class="btn btn-gold" href="tel:+'+h(c.tel)+'">Llamar</a><a class="btn btn-outline" href="https://wa.me/'+h(c.tel)+'" target="_blank" rel="noopener">WhatsApp</a></div>'+
+      '<div class="cq-etapas" role="group" aria-label="Etapa">'+ETAPAS.map(z=>'<button class="'+(z[0]===e?'on':'')+'" aria-pressed="'+(z[0]===e)+'" onclick="cqMover(\''+h(c.tel)+'\',\''+z[0]+'\')">'+punto(z[0])+z[1]+'</button>').join('')+'</div>'+
+      '<div class="cq-cuerpo"><div>'+
+        '<section><h3 class="cq-h">Próximo paso</h3><div class="cq-form"><input id="cq-px" class="cq-in" maxlength="140" value="'+h(prox(c)?.mio?c.proximo:'')+'" placeholder="'+h(prox(c)&&!prox(c).mio?'El bot sugiere: '+textoProx(c):'Por ejemplo: llamar para firmar')+'"><input id="cq-pf" class="cq-in" type="datetime-local" aria-label="Cuándo" value="'+(prox(c)?.mio&&c.proximo_at?new Date(new Date(c.proximo_at)-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16):'')+'"><button class="btn btn-outline btn-sm" onclick="cqProximo()">Guardar</button></div></section>'+
+        '<section><h3 class="cq-h">El caso</h3>'+(datos.length?'<dl class="cq-dl">'+datos.map(d=>'<dt>'+h(d[0])+'</dt><dd>'+h(d[1])+'</dd>').join('')+'</dl>':'<p class="cq-gris">'+h(c.resumen||'El bot todavía no juntó datos.')+'</p>')+(x.opinion?'<p class="cq-op"><b>Opinión del bot:</b> '+h(x.opinion)+'</p>':'')+'</section>'+
+        (pap.length?'<section><h3 class="cq-h">Papeles <small>'+(falt?(falt===1?'falta 1':'faltan '+falt):'completo')+'</small></h3><ul class="cq-check">'+pap.map(p=>'<li class="'+(p[1]?'si':'')+'">'+h(p[0])+'</li>').join('')+'</ul></section>':'')+
+      '</div><div>'+
+        '<section><h3 class="cq-h">Notas del equipo</h3><div class="cq-form"><textarea id="cq-nt" class="cq-in" rows="2" maxlength="1000" placeholder="Escribí una nota"></textarea><button class="btn btn-outline btn-sm" onclick="cqNota()">Agregar</button></div><div id="cq-notas"></div></section>'+
+        (x.historial?.length?'<section><h3 class="cq-h">Historial</h3><ol class="cq-his">'+x.historial.map(z=>'<li><span>'+h(z[1])+'</span><small>'+h(cuando(z[0]))+'</small></li>').join('')+'</ol></section>':'')+
+        (x.charla?.length?'<section><h3 class="cq-h">Últimos mensajes</h3><div class="cq-chat">'+x.charla.map(m=>'<div class="'+(m[0]==='cliente'?'':'mio')+'"><small>'+(m[0]==='cliente'?nom:m[0]==='bot'?'Bot':'Estudio')+'</small>'+h(m[1])+'</div>').join('')+'</div></section>':'')+
+      '</div></div>';
+    pintarNotas();
+  }
+  window.cqProximo = function(){ if(!ficha) return; const t = $('cq-px').value.trim(), d = $('cq-pf').value; return guardar(ficha, {proximo:t||null, proximo_at:t&&d?new Date(d).toISOString():null}, t?'Próximo paso guardado':'Próximo paso borrado'); };
+  window.cqNota = async function(){
+    const c = ficha, t = $('cq-nt').value.trim(); if(!c || !t) return;
+    const {data, error} = await sb.from('bot_casos_notas').insert({tel:c.tel, texto:t}).select('*');
+    if(error || !data?.length){ showToast('No se pudo guardar la nota', true); return; }
+    if(ficha!==c) return; notas.unshift(data[0]); $('cq-nt').value = ''; pintarNotas();
+  };
+
+  /* --- Eventos --- */
+  $('cq-q').addEventListener('input', ev=>{ filtro.q = ev.target.value; render(); });
+  $('cq-ab').addEventListener('change', ev=>{ filtro.abogado = ev.target.value; render(); });
+  const board = $('cq-board');
+  [board, $('cq-lista')].forEach(z=>{ const ab = ev=>{ const c = ev.target.closest('[data-id]'); if(c) cqAbrir(c.dataset.id); };
+    z.addEventListener('click', ab); z.addEventListener('keydown', ev=>{ if(ev.key==='Enter') ab(ev); }); });
+  board.addEventListener('dragstart', ev=>{ const c = ev.target.closest('.kb-card'); if(!c) return; arrastrando = c.dataset.id; c.classList.add('drag'); ev.dataTransfer.effectAllowed = 'move'; try{ ev.dataTransfer.setData('text/plain', arrastrando); }catch(_){} });
+  board.addEventListener('dragend', ()=>{ arrastrando = null; board.querySelectorAll('.drag,.over').forEach(x=>x.classList.remove('drag','over')); });
+  board.addEventListener('dragover', ev=>{ const col = ev.target.closest('.kb-col'); if(!col || !arrastrando) return; ev.preventDefault(); board.querySelectorAll('.kb-col.over').forEach(x=>{ if(x!==col) x.classList.remove('over'); }); col.classList.add('over'); });
+  board.addEventListener('drop', ev=>{ const col = ev.target.closest('.kb-col'); if(!col || !arrastrando) return; ev.preventDefault(); const id = arrastrando; arrastrando = null; cqMover(id, col.dataset.e); });
+})();
+</script>
+<style>
+#view-consultas .topbar{gap:12px}
+.cq-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.cq-stat{text-align:left;font-family:inherit;color:var(--g800);background:var(--white);border:1px solid var(--card-line);border-radius:16px;padding:13px 16px;cursor:pointer;display:grid;grid-template-columns:auto 1fr;column-gap:12px;align-items:center}
+.cq-stat b{grid-row:span 2;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.cq-stat span{font-size:13.5px;font-weight:600}.cq-stat small{font-size:12px;color:var(--g600)}
+.cq-stat.on{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold)}
+#cq-board{gap:12px}#cq-board .kb-col{padding:12px}#cq-board .kb-card{cursor:pointer}
+#view-consultas [data-id]:focus-visible,.cq-stat:focus-visible,.cq-etapas button:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.cq-t1{display:flex;gap:8px;align-items:center;justify-content:space-between}.cq-t1 .kb-nombre{margin:0}
+.cq-res{font-size:12.5px;color:var(--g600);margin-top:3px;line-height:1.35;overflow-wrap:anywhere}
+.cq-prox{font-size:12.5px;font-weight:600;margin-top:8px;padding:5px 9px;border-radius:8px;background:var(--g100);color:var(--g800)}
+.cq-prox.ya{background:rgba(201,165,90,.22)}
+.cq-hace{white-space:nowrap;font-size:12px;color:var(--g600)}
+#cq-board .kb-foot .kb-chip{flex-shrink:0}
+.cq-tag{font-size:10.5px;font-weight:700;color:#fff;background:#c93a3e;border-radius:980px;padding:2px 8px;vertical-align:middle;letter-spacing:0;white-space:nowrap}
+.cq-pap{display:flex;align-items:center;gap:8px;margin-top:9px;font-size:11.5px;color:var(--g600);white-space:nowrap}
+.cq-riel{flex:1;height:6px;border-radius:6px;background:rgba(118,118,128,.18);overflow:hidden}.cq-riel i{display:block;height:100%;border-radius:6px;background:var(--gold)}
+.cq-tabla{overflow-x:auto}.full-card.cq-tabla{padding:6px 18px}
+.cq-tabla table{width:100%;border-collapse:collapse;font-size:13.5px}.cq-tabla th{text-align:left;font-size:12px;color:var(--g600);font-weight:600;padding:10px 12px 10px 0;white-space:nowrap}
+.cq-tabla td{padding:11px 12px 11px 0;border-top:1px solid var(--card-line);vertical-align:middle}.cq-tabla td small{display:block;color:var(--g600);font-size:12px;margin-top:2px}
+#cq-lista tbody tr{cursor:pointer}#cq-lista tbody tr:hover{background:var(--hover)}.cq-nw{white-space:nowrap}.cq-ya{font-weight:600}
+.cq-h{font-size:15px;font-weight:600;margin:0 0 10px;color:var(--g800)}.cq-h small{font-weight:500;color:var(--g600);margin-left:6px}
+.cq-gris{color:var(--g600);font-size:13.5px}
+.cq-dos{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.cq-fila{display:grid;grid-template-columns:minmax(90px,130px) 1fr 28px 40px;gap:10px;align-items:center;font-size:13.5px;padding:6px 0}.cq-fila b{text-align:right;font-variant-numeric:tabular-nums}.cq-fila small{color:var(--g600)}.cq-fila .cq-riel{height:12px;flex:none}
+.cq-fondo{display:none;position:fixed;inset:0;z-index:210;background:rgba(15,18,32,.45);justify-content:flex-end}.cq-fondo.open{display:flex}
+.cq-panel{width:min(900px,100%);height:100%;overflow-y:auto;background:var(--white);padding:max(22px,env(safe-area-inset-top)) 26px calc(26px + env(safe-area-inset-bottom));box-shadow:-20px 0 60px rgba(0,0,0,.25)}
+.cq-cab{display:flex;justify-content:space-between;gap:14px;align-items:flex-start}.cq-cab h2{font-size:23px;letter-spacing:-.02em;color:var(--g800)}.cq-cab p{color:var(--g600);font-size:14px;margin-top:3px}
+.cq-acc{display:flex;gap:9px;margin:14px 0}
+.cq-etapas{display:flex;gap:6px;flex-wrap:wrap;padding-bottom:18px;border-bottom:1px solid var(--card-line)}
+.cq-etapas button{display:flex;align-items:center;gap:7px;font:500 13px inherit;font-family:inherit;color:var(--g600);background:none;border:1px solid var(--g200);border-radius:980px;padding:7px 13px;cursor:pointer}
+.cq-etapas button.on{color:var(--g800);font-weight:600;border-color:var(--gold);background:rgba(201,165,90,.16)}
+.cq-cuerpo{display:grid;grid-template-columns:1fr 1fr;gap:30px}.cq-cuerpo section{margin-top:20px}
+.cq-form{display:flex;flex-wrap:wrap;gap:8px}.cq-in{flex:1 1 100%;font:14px inherit;font-family:inherit;color:var(--g800);background:var(--field);border:1px solid var(--g200);border-radius:11px;padding:9px 12px;resize:vertical;min-width:0}.cq-in[type=datetime-local]{flex:1 1 170px}
+.cq-dl{display:grid;grid-template-columns:auto 1fr;gap:7px 16px;font-size:14px}.cq-dl dt{color:var(--g600)}.cq-dl dd{margin:0;overflow-wrap:anywhere;white-space:pre-line}
+.cq-op{font-size:13.5px;line-height:1.45;margin-top:12px;padding:10px 12px;border-radius:11px;background:rgba(201,165,90,.14)}
+.cq-check{list-style:none;padding:0;display:grid;gap:6px;font-size:13.5px}.cq-check li{padding-left:24px;position:relative}.cq-check li:before{content:'';position:absolute;left:0;top:2px;width:13px;height:13px;border:1.5px solid var(--g400);border-radius:4px}
+.cq-check .si{color:var(--g600)}.cq-check .si:before{content:'✓';border-color:#30a46c;background:#30a46c;color:#fff;font:700 10px/13px sans-serif;text-align:center}
+.cq-nota{margin-top:9px;padding:10px 12px;border-radius:11px;background:var(--g100);font-size:13.5px}.cq-nota small,.cq-his small,.cq-chat small{display:block;color:var(--g600);font-size:11.5px;margin-top:3px}
+.cq-his{list-style:none;padding:0 0 0 15px;border-left:2px solid var(--g200);display:grid;gap:11px;font-size:13.5px}
+.cq-chat{display:grid;gap:8px;font-size:13.5px;max-height:330px;overflow-y:auto}.cq-chat div{max-width:88%;padding:8px 12px;border-radius:13px;background:var(--g100);justify-self:start;white-space:pre-line}.cq-chat .mio{justify-self:end;background:rgba(201,165,90,.2)}.cq-chat small{margin:0 0 2px}
+@media(max-width:900px){.cq-stats{grid-template-columns:1fr 1fr}.cq-cuerpo,.cq-dos{grid-template-columns:1fr;gap:0}.cq-panel{padding-left:18px;padding-right:18px}}
+@media(max-width:600px){.cq-stat{padding:11px 12px;column-gap:9px}.cq-stat b{font-size:24px}#view-consultas .topbar{flex-wrap:wrap}}
+</style>
 </body>
 </html>
