@@ -6863,7 +6863,8 @@ function histCambios(antes, despues){
   const f = c => c.ficha || {};
   /* Vale lo que anotó el equipo, salvo que después haya habido un resultado nuevo; si no, lo que sugiere el bot. */
   const prox = c => !abierto(c) ? null : c.proximo && !(c.resultado_at && c.proximo_puesto_at && new Date(c.resultado_at) > new Date(c.proximo_puesto_at)) ? {t:c.proximo, at:c.proximo_at, mio:true} : c.proximo_bot ? {t:c.proximo_bot, at:c.proximo_bot_at} : null;
-  const COLS = 'tel,nombre,abogado,etapa,etapa_manual,resumen,papeles,motivo,anuncio,grave,primer_contacto,ultimo_mensaje,resultado_at,proximo,proximo_at,proximo_puesto_at,proximo_bot,proximo_bot_at,sirve,contactado';
+  const EQUIPO = ['Mati','Benja','Santi','Carlos'];
+  const COLS = 'tel,nombre,abogado,abogado_manual,etapa,etapa_manual,resumen,papeles,motivo,anuncio,grave,primer_contacto,ultimo_mensaje,resultado_at,proximo,proximo_at,proximo_puesto_at,proximo_bot,proximo_bot_at,sirve,contactado';
   let casos = [], permiso = false, cargando = false, arrastrando = null, pedido = 0, vista = 'tablero', ficha = null, notas = [];
   const filtro = {q:'', abogado:'', solo:''};
 
@@ -6914,7 +6915,7 @@ function histCambios(antes, despues){
     const {data, error} = await sb.from('bot_casos').select(COLS).gte('ultimo_mensaje', new Date(Date.now()-60*864e5).toISOString()).order('ultimo_mensaje',{ascending:false,nullsFirst:false}).limit(500);
     cargando = false;
     if(error){ if(!casos.length) $('cq-board').innerHTML = '<div class="cmdk-empty">No se pudieron cargar las consultas. Revisá tu conexión.</div>'; return; }
-    casos = data||[]; render();
+    casos = (data||[]).map(c=>({...c, abogado:c.abogado_manual||c.abogado})); render();
   }
   setInterval(()=>{ if(currentView==='consultas' && !document.hidden && !arrastrando && !ficha) cargar(); }, 60000);
 
@@ -6925,6 +6926,13 @@ function histCambios(antes, despues){
     if(error || !data?.length){ Object.assign(c, antes); render(); if(ficha===c) pintarFicha(); showToast('No se pudo guardar', true); return; }
     showToast(aviso);
   }
+  /* Abogado a cargo: el bot lo toma en unos minutos y desde ahí le avisa a él cuando el cliente escribe. */
+  window.cqAsignar = async function(tel, a){
+    const c = casos.find(x=>x.tel===tel); if(!c || !EQUIPO.includes(a) || c.abogado===a) return;
+    const antes = c.abogado; c.abogado = a;
+    await guardar(c, {abogado_manual:a}, (c.nombre||'La consulta')+' queda a cargo de '+a);
+    if(c.abogado_manual!==a){ c.abogado = antes; render(); if(ficha===c) pintarFicha(); }
+  };
   window.cqMover = function(tel, e){
     const c = casos.find(x=>x.tel===tel); if(!c || etapa(c)===e || !ETAPAS.some(x=>x[0]===e)) return;
     return guardar(c, {etapa_manual:e}, (c.nombre||'Consulta')+': '+ETAPAS.find(x=>x[0]===e)[1]);
@@ -7022,12 +7030,13 @@ function histCambios(antes, despues){
     const datos = (x.datos||[]).filter(d=>d[1]);
     const pap = x.papeles||[], falt = pap.filter(p=>!p[1]).length;
     $('cq-panel').innerHTML =
-      '<div class="cq-cab"><div><h2>'+nom+(c.grave?' <span class="cq-tag">Grave</span>':'')+'</h2><p>'+h(telLindo(c.tel))+(c.abogado?' · '+h(c.abogado):'')+(c.anuncio?' · Vino por '+h(c.anuncio):'')+'</p></div><button class="close-btn" onclick="cqCerrar()" aria-label="Cerrar">'+ic(I_X)+'</button></div>'+
+      '<div class="cq-cab"><div><h2>'+nom+(c.grave?' <span class="cq-tag">Grave</span>':'')+'</h2><p>'+h(telLindo(c.tel))+(c.anuncio?' · Vino por '+h(c.anuncio):'')+'</p></div><button class="close-btn" onclick="cqCerrar()" aria-label="Cerrar">'+ic(I_X)+'</button></div>'+
       '<div class="cq-acc"><a class="btn btn-gold" href="tel:+'+h(c.tel)+'">Llamar</a><a class="btn btn-outline" href="https://wa.me/'+h(c.tel)+'" target="_blank" rel="noopener">WhatsApp</a></div>'+
+      '<label class="cq-cargo" style="display:flex;align-items:center;gap:10px;margin:12px 0;font-size:14px"><b>A cargo de</b><select class="es-sel" onchange="cqAsignar(\''+h(c.tel)+'\',this.value)">'+(EQUIPO.includes(c.abogado)?'':'<option value="">Sin asignar</option>')+EQUIPO.map(a=>'<option'+(a===c.abogado?' selected':'')+'>'+a+'</option>').join('')+'</select></label>'+
       '<div class="cq-etapas" role="group" aria-label="Etapa">'+ETAPAS.map(z=>'<button class="'+(z[0]===e?'on':'')+'" aria-pressed="'+(z[0]===e)+'" onclick="cqMover(\''+h(c.tel)+'\',\''+z[0]+'\')">'+punto(z[0])+z[1]+'</button>').join('')+'</div>'+
       '<div class="cq-cuerpo"><div>'+
         '<section><h3 class="cq-h">Próximo paso</h3><div class="cq-form"><input id="cq-px" class="cq-in" maxlength="140" value="'+h(prox(c)?.mio?c.proximo:'')+'" placeholder="'+h(prox(c)&&!prox(c).mio?'El bot sugiere: '+textoProx(c):'Por ejemplo: llamar para firmar')+'"><input id="cq-pf" class="cq-in" type="datetime-local" aria-label="Cuándo" value="'+(prox(c)?.mio&&c.proximo_at?new Date(new Date(c.proximo_at)-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16):'')+'"><button class="btn btn-outline btn-sm" onclick="cqProximo()">Guardar</button></div></section>'+
-        '<section><h3 class="cq-h">El caso</h3>'+(datos.length?'<dl class="cq-dl">'+datos.map(d=>'<dt>'+h(d[0])+'</dt><dd>'+h(d[1])+'</dd>').join('')+'</dl>':'<p class="cq-gris">'+h(c.resumen||'El bot todavía no juntó datos.')+'</p>')+(x.opinion?'<p class="cq-op"><b>Opinión del bot:</b> '+h(x.opinion)+'</p>':'')+'</section>'+
+        '<section><h3 class="cq-h">El caso</h3>'+(datos.length?'<dl class="cq-dl">'+datos.map(d=>'<dt>'+h(d[0])+'</dt><dd>'+h(d[1])+'</dd>').join('')+'</dl>':'<p class="cq-gris">'+h(c.resumen||'El bot todavía no juntó datos.')+'</p>')+(/^https:\/\//.test(x.croquis||'')?'<a href="'+h(x.croquis)+'" target="_blank" rel="noopener"><img src="'+h(x.croquis)+'" alt="Croquis del accidente" loading="lazy" style="display:block;width:100%;max-width:340px;margin:12px 0;border-radius:12px;border:1px solid rgba(128,128,128,.3)"></a>':'')+(x.opinion?'<p class="cq-op"><b>Opinión del bot:</b> '+h(x.opinion)+'</p>':'')+'</section>'+
         (pap.length?'<section><h3 class="cq-h">Papeles <small>'+(falt?(falt===1?'falta 1':'faltan '+falt):'completo')+'</small></h3><ul class="cq-check">'+pap.map(p=>'<li class="'+(p[1]?'si':'')+'">'+h(p[0])+'</li>').join('')+'</ul></section>':'')+
       '</div><div>'+
         '<section><h3 class="cq-h">Notas del equipo</h3><div class="cq-form"><textarea id="cq-nt" class="cq-in" rows="2" maxlength="1000" placeholder="Escribí una nota"></textarea><button class="btn btn-outline btn-sm" onclick="cqNota()">Agregar</button></div><div id="cq-notas"></div></section>'+
